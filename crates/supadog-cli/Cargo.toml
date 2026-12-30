@@ -1,0 +1,14 @@
+[package]
+name = "supadog-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "supadog"
+path = "src/main.rs"
+
+[dependencies]
+supadog-core = { path = "../supadog-core" }
+serde_json = "1"

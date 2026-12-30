@@ -5,15 +5,15 @@ on:
   pull_request:
 
 jobs:
-  unittest:
+  cargo:
     runs-on: macos-latest
-    strategy:
-      matrix:
-        python-version: ["3.9", "3.12"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@master
         with:
-          python-version: ${{ matrix.python-version }}
-      - run: python -m unittest discover -s tests -v
-      - run: python -m py_compile src/memwatch/*.py
+          toolchain: "1.101.0"
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo test -p supadog-core -p supadog-cli
+      - run: cargo check -p supadog-gpui
+      - run: cargo clippy -p supadog-core -p supadog-cli --all-targets -- -D warnings

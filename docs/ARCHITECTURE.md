@@ -8,14 +8,14 @@ harness stores (read-only SQLite/JSON) ├─► collect_status() ─► status.
 AO CLI (session top --json) ─────────┘          │
                                                   ├─► actions (local only, verified, audited)
                                                   │
-memwatch serve (GET only, snapshot reader) ◄──────┘
+supadog serve (GET only, snapshot reader) ◄──────┘
         ▲
-        └── memwatch remote / status <peer> (bearer token, HTTPS/Tailscale or SSH)
+        └── supadog remote / status <peer> (bearer token, HTTPS/Tailscale or SSH)
 ```
 
-`memwatch check` is the only worker. It takes a single-instance lock, builds one snapshot from `ps` + kernel counters + harness stores, classifies pressure/load/stuck/zombie state, runs safe actions if thresholds are crossed, writes snapshots atomically, and appends to the log/audit trail.
+`supadog check` is the only worker. It takes a single-instance lock, builds one snapshot from `ps` + kernel counters + harness stores, classifies pressure/load/stuck/zombie state, runs safe actions if thresholds are crossed, writes snapshots atomically, and appends to the log/audit trail.
 
-`memwatch serve` never probes or mutates. It only reads `status.json` and `workloads.json` and adds a `stale`/`age_seconds` field.
+`supadog serve` never probes or mutates. It only reads `status.json` and `workloads.json` and adds a `stale`/`age_seconds` field.
 
 ## Health classification
 

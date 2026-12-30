@@ -1,7 +1,4 @@
-__pycache__/
-*.py[cod]
+target/
 .DS_Store
-dist/
-build/
-*.egg-info/
-.venv/
+*.swp
+*.swo

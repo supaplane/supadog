@@ -4,7 +4,7 @@ Public metadata (GitHub REST API) and READMEs inspected **30 Dec 2026**. Stars a
 
 ## Higher-star and directly relevant projects
 
-| Project | Stars / license | What it does | Ideas adopted into memwatch |
+| Project | Stars / license | What it does | Ideas adopted into supadog |
 |---|---:|---|---|
 | [exelban/stats](https://github.com/exelban/stats) | 44.3k / MIT | macOS menu-bar monitor; CPU/GPU/RAM/disk/net/sensors; remote module via account | Broad metric vocabulary; pressure-first view |
 | [netdata/netdata](https://github.com/netdata/netdata) | 82.1k / GPL-3.0+ | Per-second host metrics, alerts, parent/child | Explicit health/freshness states; avoid cloud coupling |
@@ -29,7 +29,7 @@ Public metadata (GitHub REST API) and READMEs inspected **30 Dec 2026**. Stars a
 | [EvilIrving/light-stats](https://github.com/EvilIrving/light-stats) | 31 / MIT | Menu-bar monitor with health score | Health score color metaphor |
 | [sown-oss/MemStats](https://github.com/sown-oss/MemStats) | 14 / MIT | Menu-bar RAM/swap monitor | Per-app/per-user views |
 
-## What memwatch ships in v0.1
+## What supadog ships in v0.1
 
 - Kernel pressure + free% + swap + compressor/wired + load per core
 - Stuck (`U`) and zombie (`Z`) counts and grouped trees
@@ -37,7 +37,7 @@ Public metadata (GitHub REST API) and READMEs inspected **30 Dec 2026**. Stars a
 - Shared-pool accounting (never sums pooled RSS per chat)
 - Safe, revalidated cleanup actions with audit log and dry-run
 - Read-only authenticated HTTP JSON API + remote peer client with fan-out
-- Admission gate (`memwatch gate -- <cmd>`)
+- Admission gate (`supadog gate -- <cmd>`)
 - launchd/systemd installer, doctor, config, logs
 
 ## Deliberately not auto-enabled (future candidates)
@@ -46,18 +46,18 @@ Public metadata (GitHub REST API) and READMEs inspected **30 Dec 2026**. Stars a
 - Project stop bundles (dev server + port + Docker + simulator) — high value; needs project adapters.
 - Menu-bar UI / TUI — CLI + JSON API first; a thin menu-bar client can be added later.
 - Prometheus exporter — JSON snapshots already contain the data; a metrics endpoint can be added without changing the collector.
-- Pre-tool admission hooks for Claude/Codex/AO — `memwatch gate` provides the primitive today.
+- Pre-tool admission hooks for Claude/Codex/AO — `supadog gate` provides the primitive today.
 
 ## Additional clean-room ideas from the watchdog audit (next layers)
 
 - **Fused signals + hysteresis**: combine kernel pressure, swap-out rate/growth, available-memory floor, compressor/wired memory, and consecutive-sample confirmation; never hold state on static swap alone; log explicit reasons.
-- **Host admission + queue/reserve**: extend `memwatch gate` into an optional queue/reservation daemon for heavy builds/tests with learned per-tree peaks, fast-lane small jobs, and shared unused reservations.
-- **Recovery + state**: persist action/resume metadata, reconcile on boot, thaw anything paused by memwatch on crash/daemon exit, TTL locks instead of world-writable `/tmp`, and action caps per pass.
+- **Host admission + queue/reserve**: extend `supadog gate` into an optional queue/reservation daemon for heavy builds/tests with learned per-tree peaks, fast-lane small jobs, and shared unused reservations.
+- **Recovery + state**: persist action/resume metadata, reconcile on boot, thaw anything paused by supadog on crash/daemon exit, TTL locks instead of world-writable `/tmp`, and action caps per pass.
 - **Identity discipline**: keep `(pid, start-time)` + session/worktree IDs, protect session leaders/foreground work/terminals/sshd/self, skip zombies, and clean orphan shells.
 - **Testing**: fake-pressure and stress fixtures without inducing real OOM; dry-run every action; watcher heartbeat/restart checks.
 - **Hard protection**: explicit never-touch allowlist for system UI, terminals, sshd, the watchdog itself, and configured apps; remote stays observe/notify only.
-- **Gap confirmation**: no reviewed project documents AO or T3 integration; only ramroom documents first-class Codex support. These adapters are the differentiator for memwatch.
+- **Gap confirmation**: no reviewed project documents AO or T3 integration; only ramroom documents first-class Codex support. These adapters are the differentiator for supadog.
 
 ## License policy
 
-Reference projects include MIT, Apache-2.0, GPL-2.0+, GPL-3.0+, LGPL-3.0. geetpurwar/Watchdog and n-WN/oom have no license (treated as all-rights-reserved; behavior-only observations). memwatch is an independent implementation under MIT; no copyleft or unlicensed code was read into or copied from. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
+Reference projects include MIT, Apache-2.0, GPL-2.0+, GPL-3.0+, LGPL-3.0. geetpurwar/Watchdog and n-WN/oom have no license (treated as all-rights-reserved; behavior-only observations). supadog is an independent implementation under MIT; no copyleft or unlicensed code was read into or copied from. See [CLEAN_ROOM.md](CLEAN_ROOM.md).

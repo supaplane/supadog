@@ -1,6 +1,6 @@
 # Clean-room record
 
-memwatch is an original implementation under the MIT License.
+supadog is an original implementation under the MIT License.
 
 ## Provenance
 
@@ -15,8 +15,12 @@ memwatch is an original implementation under the MIT License.
 - Apache-2.0: btop (NOTICE/patent terms if ever reusing code; we did not).
 - Copyleft: iGlance (GPL-3.0), Netdata (GPL-3.0+), htop (GPL-2.0+), Glances (LGPL-3.0) — behavior only; no code copied.
 - No license / all-rights-reserved: geetpurwar/Watchdog and n-WN/oom publish no LICENSE and GitHub reports `license: null`. They were used only for high-level functional observations from public documentation; no source, comments, tests, or strings were copied.
-- AO/T3 gap confirmed: none of the reviewed projects documents AO or T3 integration; only ramroom documents first-class Codex support. memwatch's AO/T3/OpenCode + pool-aware attribution is original work based on local schemas and public CLI behavior.
+- AO/T3 gap confirmed: none of the reviewed projects documents AO or T3 integration; only ramroom documents first-class Codex support. supadog's AO/T3/OpenCode + pool-aware attribution is original work based on local schemas and public CLI behavior.
+
+## Rust + GPUI port
+
+The current implementation is an original Rust workspace (`crates/supadog-core`, `crates/supadog-cli`, `crates/supadog-gpui`) written from this repository's documented behaviour — the earlier Python prototype's README, architecture/feature docs, and test fixtures — plus local harness schemas (AO CLI JSON, T3/OpenCode/Codex SQLite, Claude session files). The GPUI shell follows the engineering pattern of the user's own desktop apps (windowing, off-thread polling, toolchain pin) with original supadog naming, colours, layout, and wording; no task-app chrome or third-party monitor UI was copied.
 
 ## Our license
 
-memwatch code and documentation are MIT licensed. Copyright (c) 2026 echoHello.
+supadog code and documentation are MIT licensed. Copyright (c) 2026 Supaplane.

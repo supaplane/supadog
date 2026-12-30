@@ -48,6 +48,16 @@ Public metadata (GitHub REST API) and READMEs inspected **30 Dec 2026**. Stars a
 - Prometheus exporter — JSON snapshots already contain the data; a metrics endpoint can be added without changing the collector.
 - Pre-tool admission hooks for Claude/Codex/AO — `memwatch gate` provides the primitive today.
 
+## Additional clean-room ideas from the watchdog audit (next layers)
+
+- **Fused signals + hysteresis**: combine kernel pressure, swap-out rate/growth, available-memory floor, compressor/wired memory, and consecutive-sample confirmation; never hold state on static swap alone; log explicit reasons.
+- **Host admission + queue/reserve**: extend `memwatch gate` into an optional queue/reservation daemon for heavy builds/tests with learned per-tree peaks, fast-lane small jobs, and shared unused reservations.
+- **Recovery + state**: persist action/resume metadata, reconcile on boot, thaw anything paused by memwatch on crash/daemon exit, TTL locks instead of world-writable `/tmp`, and action caps per pass.
+- **Identity discipline**: keep `(pid, start-time)` + session/worktree IDs, protect session leaders/foreground work/terminals/sshd/self, skip zombies, and clean orphan shells.
+- **Testing**: fake-pressure and stress fixtures without inducing real OOM; dry-run every action; watcher heartbeat/restart checks.
+- **Hard protection**: explicit never-touch allowlist for system UI, terminals, sshd, the watchdog itself, and configured apps; remote stays observe/notify only.
+- **Gap confirmation**: no reviewed project documents AO or T3 integration; only ramroom documents first-class Codex support. These adapters are the differentiator for memwatch.
+
 ## License policy
 
-Reference projects include MIT, Apache-2.0, GPL-2.0+, GPL-3.0+, LGPL-3.0. memwatch is an independent implementation under MIT; no copyleft code was read into or copied from. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
+Reference projects include MIT, Apache-2.0, GPL-2.0+, GPL-3.0+, LGPL-3.0. geetpurwar/Watchdog and n-WN/oom have no license (treated as all-rights-reserved; behavior-only observations). memwatch is an independent implementation under MIT; no copyleft or unlicensed code was read into or copied from. See [CLEAN_ROOM.md](CLEAN_ROOM.md).

@@ -1,0 +1,22 @@
+[package]
+name = "supadog-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The component browser. It needs GPUI's offscreen window, which has no place in the app.
+storybook = ["gpui-kit/test-support", "dep:image"]
+
+[[bin]]
+name = "supadog-storybook"
+path = "src/bin/storybook/main.rs"
+required-features = ["storybook"]
+
+[dependencies]
+gpui-kit = "=1.2.0"
+# Draws the menu bar mark. The same version GPUI uses, without its optional parts.
+resvg = { version = "0.49", default-features = false }
+# Writes the storybook's pictures. The same version GPUI uses.
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }

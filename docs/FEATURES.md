@@ -40,11 +40,27 @@ Public metadata (GitHub REST API) and READMEs inspected **30 Dec 2026**. Stars a
 - Admission gate (`supadog gate -- <cmd>`)
 - launchd/systemd installer, doctor, config, logs
 
+## What the desktop app added
+
+| Idea | Seen in | In supadog |
+|---|---|---|
+| Graphs made of small cells, one row per core | btop | Activity page and popover |
+| A small panel in the menu bar | Stats | Popover with graphs and one cleanup button |
+| Clearing developer caches, with review first | dev-cleaner, DevSweep | Disk page and `supadog disk` |
+| Containers next to processes | Glances | Docker and services, tied to the chats that use them |
+| Process tree under each program | btop, htop | A program opens to its processes, on Programs and on every reading |
+| Network use per program | nethogs, bandwhich | Network reading, macOS only |
+| History over hours | netdata | Activity over 1, 6 and 24 hours |
+| What ran at a past moment | atop, below | Click a column on any graph: programs, processes, and the chats behind them, for a week |
+| Tokens per chat and model, from the agents' own logs | ccusage | Tokens reading on Activity, and on each chat |
+| Alert limits set on the graph itself | Grafana | Setup and Settings: two lines to drag over this Mac's own history, with recommended places for them |
+
+What is not built yet is in the [issue tracker](https://github.com/supaplane/supadog/issues?q=is%3Aissue+label%3Aenhancement).
+
 ## Deliberately not auto-enabled (future candidates)
 
 - Per-chat pause/resume (`SIGSTOP`/`SIGCONT`) — useful, but pauses can break in-flight agent turns.
 - Project stop bundles (dev server + port + Docker + simulator) — high value; needs project adapters.
-- Menu-bar UI / TUI — CLI + JSON API first; a thin menu-bar client can be added later.
 - Prometheus exporter — JSON snapshots already contain the data; a metrics endpoint can be added without changing the collector.
 - Pre-tool admission hooks for Claude/Codex/AO — `supadog gate` provides the primitive today.
 

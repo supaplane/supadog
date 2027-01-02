@@ -9,6 +9,7 @@ APP="target/Supadog.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$CARGO_TARGET_DIR/release/supadog-desktop" "$APP/Contents/MacOS/supadog-desktop"
+cp crates/supadog-ui/assets/logo/supadog.icns "$APP/Contents/Resources/supadog.icns"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -20,6 +21,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<string>supadog</string>
 	<key>CFBundleExecutable</key>
 	<string>supadog-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>supadog</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>NSAppTransportSecurity</key>

@@ -523,10 +523,100 @@ fn cmd_doctor(as_json: bool) -> i32 {
 
 fn usage() -> i32 {
     println!(
-        "supadog {}\n\nUsage: supadog <command> [options]\n\nCommands:\n  status [remote] [--json] [--sessions]\n  sessions [remote] [--json]\n  workloads [remote] [--json] [--limit N]\n  stuck [remote] [--json]\n  check [--dry-run] [--verbose]\n  serve [--bind ADDR] [--port N] [--verbose]\n  token create <name> | token list | token revoke <name>\n  remote add <name> <url> --token-stdin | remote list | remote remove <name> | remote status [name] [--json]\n  gate [--max-wait S] [--poll S] -- <command...>\n  doctor [--json]\n  install [--with-server] | uninstall\n  config\n  --version | --help",
+        "supadog {}\n\nUsage: supadog <command> [options]\n\nCommands:\n  status [remote] [--json] [--sessions]\n  sessions [remote] [--json]\n  workloads [remote] [--json] [--limit N]\n  stuck [remote] [--json]\n  disk [--json] | disk big [folder] [--json] | disk clean <id>... [--safe] [--yes]\n  check [--dry-run] [--verbose]\n  serve [--bind ADDR] [--port N] [--verbose]\n  token create <name> | token list | token revoke <name>\n  remote add <name> <url> --token-stdin | remote list | remote remove <name> | remote status [name] [--json]\n  gate [--max-wait S] [--poll S] -- <command...>\n  doctor [--json]\n  install [--with-server] | uninstall\n  config\n  mcp\n  --version | --help",
         supadog_core::util::VERSION
     );
     0
+}
+
+/// `disk`: list what can be deleted. `disk clean <id>…`: delete it, after `--yes`.
+/// `disk big [folder]`: the largest folders and files.
+fn disk(args: &Args, paths: &supadog_core::Paths) -> i32 {
+    use supadog_core::cleanup::{Outcome, Tier};
+    use supadog_core::disk;
+    let size = |mb: f64| format!("{:>9.1} GB", mb / 1024.0);
+    let words = args.positional(&[]);
+    let json = args.has("--json");
+    let print = |v: Value| println!("{}", serde_json::to_string_pretty(&v).unwrap());
+    if words.first().is_some_and(|w| w == "big") {
+        let root = words
+            .get(1)
+            .map_or_else(supadog_core::util::home_dir, std::path::PathBuf::from);
+        if !root.is_dir() {
+            eprintln!("Not a folder: {}", root.display());
+            return 1;
+        }
+        let found = disk::biggest(&root, 20);
+        if json {
+            print(json!(found));
+            return 0;
+        }
+        println!("Largest folders in {}", root.display());
+        found
+            .folders
+            .iter()
+            .for_each(|s| println!("{}  {}", size(s.mb), s.path));
+        println!("\nLargest files");
+        found
+            .files
+            .iter()
+            .for_each(|s| println!("{}  {}", size(s.mb), s.path));
+        return 0;
+    }
+    let report = disk::scan(&disk::Machine::this());
+    if words.first().is_none_or(|w| w != "clean") {
+        if json {
+            print(json!(report));
+            return 0;
+        }
+        for i in &report.items {
+            let state = match (&i.blocked, i.tier) {
+                (Some(why), _) => format!("not now: {why}"),
+                (None, Tier::Safe) => "safe".into(),
+                (None, Tier::Optional) => "your call".into(),
+            };
+            println!("{}  {:<24} {} ({state})", size(i.mb), i.id, i.title);
+        }
+        if report.items.is_empty() {
+            println!("Nothing worth deleting.");
+        }
+        if report.busy_worktrees > 0 {
+            println!(
+                "{} worktrees with build files are in use.",
+                report.busy_worktrees
+            );
+        }
+        return 0;
+    }
+    let ids = &words[1..];
+    let picked: Vec<_> = report
+        .items
+        .into_iter()
+        .filter(|i| ids.contains(&i.id) || args.has("--safe") && i.tier == Tier::Safe)
+        .filter(|i| i.blocked.is_none())
+        .collect();
+    if picked.is_empty() {
+        eprintln!("Nothing to delete. Pass IDs from `supadog disk`, or --safe.");
+        return 1;
+    }
+    if !args.has("--yes") {
+        for i in &picked {
+            println!("{}  would delete {}", size(i.mb), i.title);
+        }
+        println!("Nothing was deleted. Add --yes to do it.");
+        return 0;
+    }
+    let results = disk::clean(&picked, paths);
+    for r in &results {
+        println!(
+            "{}  {:?}: {} {}",
+            size(r.freed_mb),
+            r.outcome,
+            r.title,
+            r.detail
+        );
+    }
+    i32::from(results.iter().any(|r| r.outcome == Outcome::Failed))
 }
 
 fn main() -> std::process::ExitCode {
@@ -580,6 +670,7 @@ fn main() -> std::process::ExitCode {
                 0
             }
         }
+        "disk" => disk(&args, &paths),
         "workloads" => {
             let remote = args.positional(&["--limit"]).into_iter().next();
             let limit: usize = args
@@ -801,6 +892,7 @@ fn main() -> std::process::ExitCode {
             );
             0
         }
+        "mcp" => supadog_core::mcp::run_mcp_stdio(),
         other => {
             eprintln!("unknown command: {other}");
             usage();

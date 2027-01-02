@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::util::{
     atomic_write_json, constant_time_eq, ensure_dir, home_dir, new_token, now_iso, read_json,
-    token_hash,
+    token_hash, try_atomic_write_json,
 };
 
 #[derive(Clone, Debug)]
@@ -25,6 +25,17 @@ pub struct Paths {
     pub lock_file: PathBuf,
 }
 
+impl Paths {
+    pub fn ai_config_file(&self) -> PathBuf {
+        self.config_dir.join("ai.json")
+    }
+}
+
+/// All paths under one directory: `config/` and `state/`.
+pub fn paths_in(root: &std::path::Path) -> Paths {
+    paths_for(root.to_path_buf(), root.join("config"), root.join("state"))
+}
+
 pub fn home_paths() -> Paths {
     let home = home_dir();
     let config_dir = std::env::var_os("SUPADOG_CONFIG_DIR")
@@ -33,6 +44,10 @@ pub fn home_paths() -> Paths {
     let state_dir = std::env::var_os("SUPADOG_STATE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".local").join("state").join("supadog"));
+    paths_for(home, config_dir, state_dir)
+}
+
+fn paths_for(home: PathBuf, config_dir: PathBuf, state_dir: PathBuf) -> Paths {
     Paths {
         config_file: config_dir.join("config.json"),
         tokens_file: state_dir.join("tokens.json"),
@@ -71,6 +86,7 @@ pub fn default_config() -> Value {
             "lsof_timeout_s": 1.5, "max_lsof_processes": 8
         },
         "privacy": { "include_command_lines": false, "include_pids": false },
+        "ui": { "onboarding_completed": false, "sounds": true, "menu_bar": "icon", "appearance": "system" },
         "known_idle_apps": [
             "/Applications/Firefox.app/Contents/MacOS/firefox",
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -110,6 +126,28 @@ pub fn load_config() -> (Value, Paths) {
 pub fn load_config_from(paths: &Paths) -> Value {
     let user = read_json(&paths.config_file).unwrap_or_else(|| json!({}));
     deep_merge(&default_config(), &user)
+}
+
+/// Merge `patch` into the user's on-disk `config.json` and save atomically (0600).
+///
+/// A config file that exists but cannot be parsed is left untouched, so a typo in a hand-edited
+/// file never costs the user their settings.
+pub fn update_user_config(paths: &Paths, patch: &Value) -> Result<Value, String> {
+    let existing = if paths.config_file.exists() {
+        read_json(&paths.config_file).ok_or_else(|| {
+            format!(
+                "{} is not valid JSON, so it was not changed",
+                paths.config_file.display()
+            )
+        })?
+    } else {
+        json!({})
+    };
+    let merged_user = deep_merge(&existing, patch);
+    ensure_dir(&paths.config_dir);
+    try_atomic_write_json(&paths.config_file, &merged_user)
+        .map_err(|e| format!("Could not save {}: {e}", paths.config_file.display()))?;
+    Ok(deep_merge(&default_config(), &merged_user))
 }
 
 pub fn cfg_f64(cfg: &Value, path: &[&str], default: f64) -> f64 {
@@ -259,19 +297,7 @@ mod tests {
 
     fn temp_paths() -> (tempfile_dir::TempDir, Paths) {
         let dir = tempfile_dir::TempDir::new();
-        let paths = Paths {
-            home: dir.path.clone(),
-            config_dir: dir.path.join("config"),
-            state_dir: dir.path.join("state"),
-            config_file: dir.path.join("config/config.json"),
-            tokens_file: dir.path.join("state/tokens.json"),
-            remotes_file: dir.path.join("config/remotes.json"),
-            status_file: dir.path.join("state/status.json"),
-            sessions_file: dir.path.join("state/workloads.json"),
-            log_file: dir.path.join("state/supadog.log"),
-            audit_file: dir.path.join("state/audit.jsonl"),
-            lock_file: dir.path.join("state/supadog.lock"),
-        };
+        let paths = paths_in(&dir.path);
         (dir, paths)
     }
 
@@ -292,6 +318,19 @@ mod tests {
         assert_eq!(verify_token(&paths, "wrong"), None);
         assert!(revoke_token(&paths, "laptop"));
         assert_eq!(verify_token(&paths, &tok), None);
+    }
+
+    #[test]
+    fn saving_settings_reports_problems_and_keeps_broken_files() {
+        let (_dir, paths) = temp_paths();
+        let merged = update_user_config(&paths, &json!({"thresholds": {"warn_stuck": 7}})).unwrap();
+        assert_eq!(cfg_i64(&merged, &["thresholds", "warn_stuck"], 0), 7);
+        std::fs::write(&paths.config_file, "{ not json").unwrap();
+        assert!(update_user_config(&paths, &json!({"a": 1})).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&paths.config_file).unwrap(),
+            "{ not json"
+        );
     }
 
     #[test]

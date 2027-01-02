@@ -6,7 +6,16 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# Parallel directory reading, from ripgrep.
+ignore = "0.4"
+# Fast text search, from ripgrep too. Agents' logs run to gigabytes.
+memchr = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Keep key order when editing other tools' config files.
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+tempfile = "3"
 ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

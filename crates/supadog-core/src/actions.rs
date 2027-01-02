@@ -96,6 +96,56 @@ fn is_protected(pid: i32) -> bool {
     pid <= 1 || pid == std::process::id() as i32
 }
 
+/// Commands that are never signalled even when they sit inside a matched process tree:
+/// system session processes, remote logins, terminals, interactive shells, and supadog itself.
+pub fn is_protected_command(cmd: &str) -> bool {
+    const TERMINAL_APPS: [&str; 9] = [
+        "/Terminal.app/",
+        "/iTerm.app/",
+        "/iTerm2.app/",
+        "/Ghostty.app/",
+        "/Warp.app/",
+        "/WezTerm.app/",
+        "/kitty.app/",
+        "/Alacritty.app/",
+        "/Hyper.app/",
+    ];
+    if TERMINAL_APPS.iter().any(|app| cmd.contains(app)) {
+        return true;
+    }
+    let mut words = cmd.split_whitespace();
+    let argv0 = words.next().unwrap_or("");
+    let name = argv0.rsplit('/').next().unwrap_or(argv0);
+    let bare = name.trim_start_matches('-');
+    if matches!(
+        bare,
+        "launchd"
+            | "sshd"
+            | "sshd-session"
+            | "login"
+            | "loginwindow"
+            | "WindowServer"
+            | "kernel_task"
+            | "systemd"
+            | "tmux"
+            | "screen"
+            | "supadog"
+            | "supadog-desktop"
+    ) || bare == "sshd:"
+        || bare == "tmux:"
+    {
+        return true;
+    }
+    if matches!(bare, "zsh" | "bash" | "fish" | "sh" | "dash" | "ksh" | "nu") {
+        // `-zsh` is a login shell. Without a script or `-c`, a shell is waiting for a person.
+        let runs_something = words.any(|w| {
+            !w.starts_with('-') || (w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
+        });
+        return name.starts_with('-') || !runs_something;
+    }
+    false
+}
+
 pub fn kill_tree(
     pids: &[i32],
     reason: &str,
@@ -103,60 +153,10 @@ pub fn kill_tree(
     killer: &mut dyn Killer,
     log: &mut dyn FnMut(&str),
 ) -> Option<Value> {
-    let mut unique: Vec<i32> = Vec::new();
-    for p in pids {
-        if !is_protected(*p) && !unique.contains(p) {
-            unique.push(*p);
-        }
-    }
-    if unique.is_empty() {
-        return None;
-    }
-    let ids = identity_map();
-    let expected: HashMap<i32, Identity> = unique
-        .iter()
-        .filter_map(|p| ids.get(p).map(|id| (*p, id.clone())))
-        .collect();
-    if expected.is_empty() {
-        return None;
-    }
-    let verified = verify(&identity_map(), &expected);
-    if verified.is_empty() {
-        return None;
-    }
-    if dry {
-        log(&format!(
-            "DRY-RUN would kill {} procs ({reason})",
-            verified.len()
-        ));
-        return Some(
-            json!({"action": "kill_tree", "dry_run": true, "reason": reason,
-                           "pid_count": verified.len(), "pid_preview": verified.iter().take(8).copied().collect::<Vec<_>>()}),
-        );
-    }
-    for p in &verified {
-        killer.term(*p);
-    }
-    killer.sleep(2);
-    let expected_survivors: HashMap<i32, Identity> = verified
-        .iter()
-        .filter_map(|p| expected.get(p).map(|id| (*p, id.clone())))
-        .collect();
-    let survivors = verify(&identity_map(), &expected_survivors);
-    for p in &survivors {
-        killer.kill(*p);
-    }
-    if !survivors.is_empty() {
-        killer.sleep(1);
-    }
-    log(&format!("killed {} procs ({reason})", verified.len()));
-    Some(
-        json!({"action": "kill_tree", "reason": reason, "pid_count": verified.len(),
-                 "pid_preview": verified.iter().take(8).copied().collect::<Vec<_>>()}),
-    )
+    kill_tree_with(pids, reason, dry, killer, log, &mut identity_map)
 }
 
-/// Injectable-identity variant used by unit tests (no live `ps` identity calls).
+/// [`kill_tree`] with an injectable identity source, so tests make no live `ps` calls.
 pub fn kill_tree_with<F>(
     pids: &[i32],
     reason: &str,
@@ -181,6 +181,7 @@ where
     let expected: HashMap<i32, Identity> = unique
         .iter()
         .filter_map(|p| ids.get(p).map(|id| (*p, id.clone())))
+        .filter(|(_, id)| !is_protected_command(&id.cmd))
         .collect();
     if expected.is_empty() {
         return None;
@@ -231,38 +232,91 @@ pub fn cleanup_stuck_simulators(
     cleanup_stuck_simulators_with(rows, cfg, dry, killer, log, &mut identity_map)
 }
 
-pub fn cleanup_stuck_simulators_with<F>(
-    rows: &[ProcessRow],
-    cfg: &Value,
-    dry: bool,
-    killer: &mut dyn Killer,
-    log: &mut dyn FnMut(&str),
-    identities: &mut F,
-) -> Vec<Value>
-where
-    F: FnMut() -> HashMap<i32, Identity>,
-{
-    let mut actions = Vec::new();
-    let (by, ch) = process_maps(rows);
-    let threshold = cfg_i64(&cfg["actions"], &["simulator_stuck_threshold"], 5);
-    for r in rows {
-        if r.cmd.contains("/bin/simctl ")
-            && r.cmd.trim_start().starts_with("/Library/Developer/")
-            && r.etime_s > 120
-            && (r.stat.starts_with('U') || r.stat.starts_with('?'))
-            && let Some(mut rec) = kill_tree_with(
-                &subtree(r.pid, &ch),
-                &format!("stuck simctl {}", r.pid),
-                dry,
-                killer,
-                log,
-                identities,
-            )
-        {
-            rec["action"] = json!("kill_stuck_simctl");
-            actions.push(rec);
+/// A process tree matched by one of the cleanup rules.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub action: &'static str,
+    pub root: i32,
+    pub pids: Vec<i32>,
+    /// Shown to people and stored in the audit log; never contains PIDs or command lines.
+    pub reason: String,
+    pub app: Option<String>,
+    pub stuck: i64,
+    pub zombie: i64,
+}
+
+impl Target {
+    fn new(action: &'static str, root: i32, pids: Vec<i32>, reason: impl Into<String>) -> Self {
+        Self {
+            action,
+            root,
+            pids,
+            reason: reason.into(),
+            app: None,
+            stuck: 0,
+            zombie: 0,
         }
     }
+
+    pub fn rss_bytes(&self, rows: &[ProcessRow]) -> i64 {
+        rows.iter()
+            .filter(|r| self.pids.contains(&r.pid))
+            .map(|r| r.rss_bytes)
+            .sum()
+    }
+
+    /// Kill the tree (or plan it when `dry`) and describe it as an audit record.
+    pub fn run<F>(
+        &self,
+        dry: bool,
+        killer: &mut dyn Killer,
+        log: &mut dyn FnMut(&str),
+        identities: &mut F,
+    ) -> Option<Value>
+    where
+        F: FnMut() -> HashMap<i32, Identity>,
+    {
+        let logged = format!("{} [pid {}]", self.reason, self.root);
+        let mut rec = kill_tree_with(&self.pids, &logged, dry, killer, log, identities)?;
+        rec["action"] = json!(self.action);
+        rec["reason"] = json!(self.reason);
+        if self.stuck + self.zombie > 0 {
+            rec["stuck"] = json!(self.stuck);
+            rec["zombie"] = json!(self.zombie);
+        }
+        if let Some(app) = &self.app {
+            rec["app"] = json!(app);
+        }
+        Some(rec)
+    }
+}
+
+/// `simctl` commands wedged in uninterruptible sleep for more than two minutes.
+pub fn find_stuck_simctl(rows: &[ProcessRow]) -> Vec<Target> {
+    let (_, ch) = process_maps(rows);
+    rows.iter()
+        .filter(|r| {
+            r.cmd.contains("/bin/simctl ")
+                && r.cmd.trim_start().starts_with("/Library/Developer/")
+                && r.etime_s > 120
+                && (r.stat.starts_with('U') || r.stat.starts_with('?'))
+        })
+        .map(|r| {
+            Target::new(
+                "kill_stuck_simctl",
+                r.pid,
+                subtree(r.pid, &ch),
+                format!("simctl stuck for {} min", r.etime_s / 60),
+            )
+        })
+        .collect()
+}
+
+/// Simulators full of stuck or zombie processes, idle, and not running an app under test.
+pub fn find_wedged_simulators(rows: &[ProcessRow], cfg: &Value) -> Vec<Target> {
+    let (by, ch) = process_maps(rows);
+    let threshold = cfg_i64(&cfg["actions"], &["simulator_stuck_threshold"], 5);
+    let mut found = Vec::new();
     for root in rows
         .iter()
         .filter(|r| r.cmd.contains("launchd_sim") && r.cmd.contains("/CoreSimulator/Devices/"))
@@ -279,28 +333,92 @@ where
                 || p.cmd.contains("xctest")
                 || p.cmd.contains("XCUI")
         });
-        if stuck + zombie >= threshold
-            && !custom
-            && maxcpu < 2.0
-            && let Some(mut rec) = kill_tree_with(
-                &pids,
-                &format!(
-                    "wedged simulator root={} stuck={stuck} zombie={zombie}",
-                    root.pid
-                ),
-                dry,
-                killer,
-                log,
-                identities,
-            )
-        {
-            rec["action"] = json!("kill_wedged_simulator");
-            rec["stuck"] = json!(stuck);
-            rec["zombie"] = json!(zombie);
-            actions.push(rec);
+        if stuck + zombie >= threshold && !custom && maxcpu < 2.0 {
+            let mut target = Target::new(
+                "kill_wedged_simulator",
+                root.pid,
+                pids,
+                format!("Simulator with {stuck} stuck and {zombie} zombie processes"),
+            );
+            target.stuck = stuck;
+            target.zombie = zombie;
+            found.push(target);
         }
     }
-    actions
+    found
+}
+
+/// Agent Orchestrator chat hosts whose app has gone away, idle past the minimum age.
+pub fn find_detached_ao_hosts(rows: &[ProcessRow], cfg: &Value) -> Vec<Target> {
+    let (_, ch) = process_maps(rows);
+    let min_age = cfg_i64(&cfg["actions"], &["detached_host_min_age_s"], 120);
+    rows.iter()
+        .filter(|r| {
+            r.cmd.contains("ao-chat-host") && r.ppid == 1 && r.cpu < 0.5 && r.etime_s >= min_age
+        })
+        .map(|r| {
+            Target::new(
+                "kill_detached_ao_host",
+                r.pid,
+                subtree(r.pid, &ch),
+                format!("AO chat host left behind, idle, running {}", r.etime),
+            )
+        })
+        .collect()
+}
+
+/// Configured desktop apps that are open but using almost no CPU.
+pub fn find_quiet_apps(rows: &[ProcessRow], cfg: &Value) -> Vec<Target> {
+    let (by, ch) = process_maps(rows);
+    let max_cpu = cfg_f64(&cfg["actions"], &["max_app_cpu"], 5.0);
+    let mut found: Vec<Target> = Vec::new();
+    for pattern in cfg["known_idle_apps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+    {
+        for root in rows.iter().filter(|r| r.cmd.starts_with(pattern)) {
+            let pids = subtree(root.pid, &ch);
+            let busiest = pids
+                .iter()
+                .filter_map(|p| by.get(p))
+                .map(|p| p.cpu)
+                .fold(0.0f64, f64::max);
+            // A helper started by an app that is already listed goes away with that app.
+            if busiest >= max_cpu || found.iter().any(|t| t.pids.contains(&root.pid)) {
+                continue;
+            }
+            let app = pattern.rsplit('/').next().unwrap_or(pattern);
+            let mut target = Target::new(
+                "close_idle_app",
+                root.pid,
+                pids,
+                format!("{app} is open but idle"),
+            );
+            target.app = Some(app.to_string());
+            found.push(target);
+        }
+    }
+    found
+}
+
+pub fn cleanup_stuck_simulators_with<F>(
+    rows: &[ProcessRow],
+    cfg: &Value,
+    dry: bool,
+    killer: &mut dyn Killer,
+    log: &mut dyn FnMut(&str),
+    identities: &mut F,
+) -> Vec<Value>
+where
+    F: FnMut() -> HashMap<i32, Identity>,
+{
+    find_stuck_simctl(rows)
+        .into_iter()
+        .chain(find_wedged_simulators(rows, cfg))
+        .filter_map(|t| t.run(dry, killer, log, identities))
+        .collect()
 }
 
 pub fn cleanup_detached_ao_hosts(
@@ -324,25 +442,10 @@ pub fn cleanup_detached_with<F>(
 where
     F: FnMut() -> HashMap<i32, Identity>,
 {
-    let mut actions = Vec::new();
-    let (_by, ch) = process_maps(rows);
-    let min_age = cfg_i64(&cfg["actions"], &["detached_host_min_age_s"], 120);
-    for root in rows.iter().filter(|r| {
-        r.cmd.contains("ao-chat-host") && r.ppid == 1 && r.cpu < 0.5 && r.etime_s >= min_age
-    }) {
-        if let Some(mut rec) = kill_tree_with(
-            &subtree(root.pid, &ch),
-            &format!("detached AO chat-host {}", root.pid),
-            dry,
-            killer,
-            log,
-            identities,
-        ) {
-            rec["action"] = json!("kill_detached_ao_host");
-            actions.push(rec);
-        }
-    }
-    actions
+    find_detached_ao_hosts(rows, cfg)
+        .into_iter()
+        .filter_map(|t| t.run(dry, killer, log, identities))
+        .collect()
 }
 
 pub fn ao_age_minutes(activity: &Value) -> Option<f64> {
@@ -434,45 +537,60 @@ pub fn exit_idle_ao_sessions(
         .and_then(|d| d.as_array())
         .cloned()
         .unwrap_or_default();
-    let targets = plan_idle_ao_sessions(&data, level, metrics, cfg);
+    let min_age = idle_ao_threshold_minutes(level, metrics, cfg);
     let mut actions = Vec::new();
-    for (sid, age) in targets {
+    for (sid, age) in plan_idle_ao_sessions(&data, level, metrics, cfg) {
         if dry {
             log(&format!(
                 "DRY-RUN would exit idle AO session {sid} (idle {age:.1}m)"
             ));
             continue;
         }
-        let got = run(&[ao_cli, "session", "get", &sid, "--json"], timeout);
-        if got.code != 0 {
-            log(&format!("AO session get {sid} failed"));
-            continue;
-        }
-        let sess: Value = match serde_json::from_str(&got.stdout) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let session = sess.get("session").cloned().unwrap_or(json!({}));
-        let activity = session.get("activity").cloned().unwrap_or(json!({}));
-        let min_age = idle_ao_threshold_minutes(level, metrics, cfg);
-        let age2 = ao_age_minutes(&activity);
-        if activity.get("state").and_then(|v| v.as_str()) != Some("idle")
-            || session.get("status").and_then(|v| v.as_str()) == Some("working")
-            || age2.is_some_and(|a| a < min_age)
-        {
-            log(&format!("AO session {sid} no longer idle; skipped"));
-            continue;
-        }
-        let exited = run(
-            &[ao_cli, "session", "exit-agent", &sid, "--json"],
-            timeout + 10,
-        );
-        if exited.code == 0 {
-            actions.push(json!({"action": "exit_idle_ao_session", "session": sid, "idle_minutes": (age * 10.0).round() / 10.0}));
-            log(&format!("exited idle AO session {sid} (idle {age:.1}m)"));
+        match exit_ao_session(cfg, &sid, min_age) {
+            Ok(rec) => {
+                log(&format!("exited idle AO session {sid} (idle {age:.1}m)"));
+                actions.push(rec);
+            }
+            Err(e) => log(&format!("AO session {sid} skipped: {e}")),
         }
     }
     actions
+}
+
+/// Ask AO to end one session, after checking with AO that it is still idle.
+pub fn exit_ao_session(cfg: &Value, sid: &str, min_age: f64) -> Result<Value, String> {
+    let ao_cli = crate::config::cfg_str(cfg, &["harnesses", "ao_cli"], "");
+    let timeout = cfg_f64(cfg, &["harnesses", "ao_timeout_s"], 10.0) as u64;
+    let got = run(&[ao_cli, "session", "get", sid, "--json"], timeout);
+    if got.code != 0 {
+        return Err("AO could not look up the session".into());
+    }
+    let parsed: Value =
+        serde_json::from_str(&got.stdout).map_err(|e| format!("unreadable AO reply: {e}"))?;
+    let session = &parsed["session"];
+    let age = ao_age_minutes(&session["activity"]);
+    if session["activity"]["state"].as_str() != Some("idle")
+        || session["status"].as_str() == Some("working")
+        || age.is_some_and(|a| a < min_age)
+    {
+        return Err("no longer idle".into());
+    }
+    let exited = run(
+        &[ao_cli, "session", "exit-agent", sid, "--json"],
+        timeout + 10,
+    );
+    if exited.code != 0 {
+        return Err(format!(
+            "AO refused: {}",
+            crate::util::truncate(&exited.stderr, 120)
+        ));
+    }
+    let idle = age.unwrap_or(min_age);
+    Ok(json!({
+        "action": "exit_idle_ao_session", "session": sid,
+        "idle_minutes": (idle * 10.0).round() / 10.0,
+        "reason": format!("AO session idle for {idle:.0} min"),
+    }))
 }
 
 pub fn hid_idle_seconds() -> f64 {
@@ -534,37 +652,11 @@ where
     if hid_idle < cfg_f64(&cfg["actions"], &["hid_idle_required_s"], 300.0) {
         return actions;
     }
-    let (by, ch) = process_maps(rows);
-    let max_cpu = cfg_f64(&cfg["actions"], &["max_app_cpu"], 5.0);
-    let patterns: Vec<String> = cfg["known_idle_apps"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    for pattern in &patterns {
-        for root in rows.iter().filter(|r| r.cmd.starts_with(pattern.as_str())) {
-            let pids = subtree(root.pid, &ch);
-            let procs: Vec<&ProcessRow> = pids.iter().filter_map(|p| by.get(p)).collect();
-            if !procs.is_empty() && procs.iter().map(|p| p.cpu).fold(0.0f64, f64::max) < max_cpu {
-                let app_name = pattern.rsplit('/').next().unwrap_or(pattern);
-                if let Some(mut rec) = kill_tree_with(
-                    &pids,
-                    &format!("idle app {app_name}"),
-                    dry,
-                    killer,
-                    log,
-                    identities,
-                ) {
-                    rec["action"] = json!("close_idle_app");
-                    rec["app"] = json!(app_name);
-                    actions.push(rec);
-                }
-            }
-        }
-    }
+    actions.extend(
+        find_quiet_apps(rows, cfg)
+            .into_iter()
+            .filter_map(|t| t.run(dry, killer, log, identities)),
+    );
     actions
 }
 
@@ -612,7 +704,11 @@ pub fn run_actions_with(
                         log(&format!(
                             "DRY-RUN would exit idle AO session {sid} (idle {age:.1}m)"
                         ));
-                        actions.push(json!({"action": "exit_idle_ao_session", "session": sid, "dry_run": true, "idle_minutes": (age * 10.0).round() / 10.0}));
+                        actions.push(json!({
+                            "action": "exit_idle_ao_session", "session": sid, "dry_run": true,
+                            "idle_minutes": (age * 10.0).round() / 10.0,
+                            "reason": format!("AO session idle for {age:.0} min"),
+                        }));
                     }
                 }
             }
@@ -739,6 +835,85 @@ mod tests {
             cleanup_stuck_simulators_with(&rows, &cfg, true, &mut killer, &mut |_| {}, &mut idents);
         assert_eq!(acts.len(), 1);
         assert_eq!(acts[0]["action"], json!("kill_stuck_simctl"));
+    }
+
+    #[test]
+    fn protected_commands() {
+        for cmd in [
+            "-zsh",
+            "/bin/zsh -l",
+            "/bin/bash",
+            "zsh -i",
+            "/usr/sbin/sshd -i",
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+            "/sbin/launchd",
+            "./target/debug/supadog-desktop",
+            "/Users/x/.local/share/supadog/supadog serve",
+            "tmux new -s main",
+        ] {
+            assert!(is_protected_command(cmd), "{cmd} must be protected");
+        }
+        for cmd in [
+            "/bin/zsh -c npm run dev",
+            "/bin/bash /tmp/build.sh",
+            "bash -lc make",
+            "launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/A/data",
+            "node /app/server.js",
+            "ao-chat-host abc",
+        ] {
+            assert!(!is_protected_command(cmd), "{cmd} should be allowed");
+        }
+    }
+
+    #[test]
+    fn a_shell_inside_a_matched_tree_is_left_alone() {
+        let ids: HashMap<i32, Identity> = [(60, "ao-chat-host abc"), (61, "-zsh")]
+            .into_iter()
+            .map(|(pid, cmd)| {
+                (
+                    pid,
+                    Identity {
+                        start: "start".into(),
+                        cmd: cmd.into(),
+                    },
+                )
+            })
+            .collect();
+        let mut killer = FakeKiller {
+            term: vec![],
+            kill: vec![],
+        };
+        let rec = kill_tree_with(
+            &[60, 61],
+            "test",
+            false,
+            &mut killer,
+            &mut |_| {},
+            &mut || ids.clone(),
+        )
+        .unwrap();
+        assert_eq!(rec["pid_count"], 1);
+        assert_eq!(killer.term, vec![60]);
+    }
+
+    #[test]
+    fn audit_reasons_carry_no_pids() {
+        let rows = vec![row(4242, 1, "S", "ao-chat-host abc")];
+        let mut idents = identities_for(&[4242]);
+        let mut killer = FakeKiller {
+            term: vec![],
+            kill: vec![],
+        };
+        let recs = cleanup_detached_with(
+            &rows,
+            &default_config(),
+            true,
+            &mut killer,
+            &mut |_| {},
+            &mut idents,
+        );
+        assert!(!recs[0]["reason"].as_str().unwrap().contains("4242"));
     }
 
     #[test]

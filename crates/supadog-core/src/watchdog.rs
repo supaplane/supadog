@@ -6,28 +6,45 @@ use std::fs::OpenOptions;
 use serde_json::{Value, json};
 
 use crate::actions::run_actions;
-use crate::collector::{classify, collect_metrics, stuck_zombie_groups};
+use crate::collector::{ProcessRow, classify, collect_metrics, stuck_zombie_groups};
 use crate::config::{Paths, cfg_bool, load_config};
 use crate::harnesses::collect_harnesses;
 use crate::util::{append_jsonl, append_log, atomic_write_json, ensure_dir, now_iso};
 
-/// Apply privacy flags to a status/sessions document before it is stored or served.
-/// Default: omit command lines and PIDs.
-pub fn apply_privacy(status: &mut Value, cfg: &Value) {
-    let include_pids = cfg_bool(&cfg["privacy"], &["include_pids"], false);
-    let include_commands = cfg_bool(&cfg["privacy"], &["include_command_lines"], false);
-    if !include_pids && let Some(wls) = status.get_mut("workloads").and_then(|w| w.as_array_mut()) {
-        for w in wls {
-            if let Some(obj) = w.as_object_mut() {
-                obj.remove("pids");
-            }
+/// Remove a field from every object in `doc[list]`.
+fn strip_field(doc: &mut Value, list: &str, field: &str) {
+    for item in doc
+        .get_mut(list)
+        .and_then(|v| v.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove(field);
         }
     }
-    if !include_commands {
-        // Workload/session documents never carry raw command lines; stuck samples are
-        // already redacted in `stuck_zombie_groups`. Nothing further to strip.
+}
+
+/// Apply privacy flags to a status/sessions document before it is stored or served.
+/// Default: omit PIDs. Raw command lines never reach these documents; stuck-process samples are
+/// redacted where they are collected.
+pub fn apply_privacy(status: &mut Value, cfg: &Value) {
+    if cfg_bool(&cfg["privacy"], &["include_pids"], false) {
+        return;
     }
-    let _ = include_commands;
+    strip_field(status, "workloads", "pids");
+    strip_field(status, "actions", "pid_preview");
+}
+
+/// One full look at the machine, with the raw rows kept for follow-up work in the same process.
+pub struct Pass {
+    pub metrics: Value,
+    pub rows: Vec<ProcessRow>,
+    pub level: String,
+    pub status: Value,
+    pub harness: Value,
+    /// Action records with full detail, for the local audit log.
+    pub actions: Vec<Value>,
 }
 
 pub fn collect_status(
@@ -36,7 +53,17 @@ pub fn collect_status(
     dry: bool,
     log: &mut dyn FnMut(&str),
 ) -> (Value, Value) {
-    let (mut metrics, rows) = collect_metrics();
+    let pass = collect_pass(cfg, execute_actions, dry, log);
+    (pass.status, pass.harness)
+}
+
+pub fn collect_pass(
+    cfg: &Value,
+    execute_actions: bool,
+    dry: bool,
+    log: &mut dyn FnMut(&str),
+) -> Pass {
+    let (metrics, rows) = collect_metrics();
     let observed_at = now_iso();
     let (level, reasons) = classify(&metrics, cfg);
     let harness = collect_harnesses(rows.clone(), cfg);
@@ -61,7 +88,15 @@ pub fn collect_status(
             *session_counts.entry(key).or_insert(0) += 1;
         }
     }
-    metrics.as_object_mut().map(|m| m.remove("accounted"));
+    let mut warnings = harness["warnings"].as_array().cloned().unwrap_or_default();
+    if let Some(error) = metrics["processes"]["error"].as_str() {
+        warnings.push(json!(format!("process list unavailable: {error}")));
+    }
+    let mut shown_metrics = metrics.clone();
+    if let Some(m) = shown_metrics.as_object_mut() {
+        m.remove("accounted");
+    }
+    let action_count = actions.len();
     let mut status = json!({
         "schema_version": crate::util::SCHEMA_VERSION,
         "service": "supadog",
@@ -72,7 +107,7 @@ pub fn collect_status(
         "platform": metrics["platform"].clone(),
         "level": level,
         "reasons": reasons,
-        "metrics": metrics,
+        "metrics": shown_metrics,
         "stuck_groups": stuck_groups,
         "workloads": workloads.iter().take(15).cloned().collect::<Vec<_>>(),
         "sessions_summary": session_counts,
@@ -83,25 +118,25 @@ pub fn collect_status(
             "workload_count": workloads.len(),
         },
         "harnesses": harness["harnesses"].clone(),
-        "warnings": harness["warnings"].clone(),
-        "actions": actions,
-        "action_count": actions_len(&harness, execute_actions),
+        "warnings": warnings,
+        "actions": actions.clone(),
+        "action_count": action_count,
     });
-    // action_count reflects executed actions, not harness data.
-    let action_count = status["actions"].as_array().map(|a| a.len()).unwrap_or(0);
-    status["action_count"] = json!(action_count);
     apply_privacy(&mut status, cfg);
-    (status, harness)
+    Pass {
+        metrics,
+        rows,
+        level,
+        status,
+        harness,
+        actions,
+    }
 }
 
-fn actions_len(_harness: &Value, _execute: bool) -> usize {
-    0
-}
-
-pub fn write_snapshots(status: &Value, harness: &Value, paths: &Paths) {
+pub fn write_snapshots(status: &Value, harness: &Value, cfg: &Value, paths: &Paths) {
     ensure_dir(&paths.state_dir);
     atomic_write_json(&paths.status_file, status);
-    let doc = json!({
+    let mut doc = json!({
         "schema_version": crate::util::SCHEMA_VERSION,
         "observed_at": status["observed_at"].clone(),
         "hostname": status["hostname"].clone(),
@@ -111,6 +146,8 @@ pub fn write_snapshots(status: &Value, harness: &Value, paths: &Paths) {
         "harnesses": harness["harnesses"].clone(),
         "warnings": harness["warnings"].clone(),
     });
+    // This file is what `/v1/sessions` serves to other machines.
+    apply_privacy(&mut doc, cfg);
     atomic_write_json(&paths.sessions_file, &doc);
 }
 
@@ -155,14 +192,13 @@ pub fn run_check_with(cfg: &Value, paths: &Paths, dry: bool, verbose: bool) -> i
     };
     let log_path = paths.log_file.clone();
     let mut log_fn = |msg: &str| append_log(&log_path, msg, verbose);
-    let (status, harness) = collect_status(cfg, true, dry, &mut log_fn);
-    write_snapshots(&status, &harness, paths);
-    if let Some(actions) = status["actions"].as_array() {
-        for act in actions {
-            let mut rec = act.clone();
-            rec["observed_at"] = status["observed_at"].clone();
-            append_jsonl(&paths.audit_file, &rec);
-        }
+    let pass = collect_pass(cfg, true, dry, &mut log_fn);
+    let status = &pass.status;
+    write_snapshots(status, &pass.harness, cfg, paths);
+    crate::history::record(paths, &pass.rows, &pass.harness["workloads"]);
+    for mut rec in pass.actions {
+        rec["observed_at"] = status["observed_at"].clone();
+        append_jsonl(&paths.audit_file, &rec);
     }
     let met = &status["metrics"];
     let mem = &met["memory"];
@@ -179,7 +215,7 @@ pub fn run_check_with(cfg: &Value, paths: &Paths, dry: bool, verbose: bool) -> i
     append_log(
         &paths.log_file,
         &format!(
-            "{} free={}% swap={:.1}/{:.1}GB load={}/{}/{} procs={} stuck={} zombie={} actions={}{}",
+            "{} free={}% swap={:.1}/{:.1}GB load={}/{}/{} cpu={}% procs={} stuck={} zombie={} actions={}{}",
             status["level"].as_str().unwrap_or("?"),
             mem["free_pct"]
                 .as_f64()
@@ -190,6 +226,10 @@ pub fn run_check_with(cfg: &Value, paths: &Paths, dry: bool, verbose: bool) -> i
             met["load"]["1"],
             met["load"]["5"],
             met["load"]["15"],
+            met["cpu"]["used_pct"]
+                .as_f64()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
             procs["total"],
             procs["stuck"],
             procs["zombie"],
@@ -203,4 +243,39 @@ pub fn run_check_with(cfg: &Value, paths: &Paths, dry: bool, verbose: bool) -> i
         verbose,
     );
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_documents_omit_pids_by_default() {
+        let doc = json!({
+            "workloads": [{"title": "a", "pids": [1, 2]}],
+            "actions": [{"action": "kill_tree", "pid_preview": [3]}],
+        });
+        let mut hidden = doc.clone();
+        apply_privacy(&mut hidden, &crate::config::default_config());
+        assert!(hidden["workloads"][0].get("pids").is_none());
+        assert!(hidden["actions"][0].get("pid_preview").is_none());
+
+        // The sessions file is written from the raw harness data, so it is checked on its own.
+        let dir = crate::config::tempfile_dir::TempDir::new();
+        let paths = crate::config::paths_in(&dir.path);
+        let harness = json!({"workloads": [{"title": "a", "pids": [1, 2]}], "sessions": []});
+        write_snapshots(
+            &json!({}),
+            &harness,
+            &crate::config::default_config(),
+            &paths,
+        );
+        let text = std::fs::read_to_string(&paths.sessions_file).unwrap();
+        assert!(text.contains("\"title\""));
+        assert!(!text.contains("pids"));
+
+        let mut shown = doc.clone();
+        apply_privacy(&mut shown, &json!({"privacy": {"include_pids": true}}));
+        assert_eq!(shown, doc);
+    }
 }

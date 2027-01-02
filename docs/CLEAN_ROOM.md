@@ -19,7 +19,13 @@ supadog is an original implementation under the MIT License.
 
 ## Rust + GPUI port
 
-The current implementation is an original Rust workspace (`crates/supadog-core`, `crates/supadog-cli`, `crates/supadog-gpui`) written from this repository's documented behaviour — the earlier Python prototype's README, architecture/feature docs, and test fixtures — plus local harness schemas (AO CLI JSON, T3/OpenCode/Codex SQLite, Claude session files). The GPUI shell follows the engineering pattern of the user's own desktop apps (windowing, off-thread polling, toolchain pin) with original supadog naming, colours, layout, and wording; no task-app chrome or third-party monitor UI was copied.
+The current implementation is an original Rust workspace (`crates/supadog-core`, `crates/supadog-cli`, `crates/supadog-ui`, `crates/supadog-gpui`) written from this repository's documented behaviour — the earlier Python prototype's README, architecture/feature docs, and test fixtures — plus local harness schemas (AO CLI JSON, T3/OpenCode/Codex SQLite, Claude session files). The GPUI shell follows the engineering pattern of the user's own desktop apps (windowing, off-thread polling, toolchain pin) with original supadog naming, colours, layout, and wording; no task-app chrome or third-party monitor UI was copied.
+
+## Bundled files from others
+
+- Brand marks from LobeHub lobe-icons (MIT) and Simple Icons (CC0). Which file comes from where is in [NOTICE.md](../crates/supadog-ui/assets/brands/NOTICE.md). The marks stay trademarks of their owners and only say which tool a row belongs to.
+- The Inter and JetBrains Mono fonts (SIL Open Font License), with their licences next to them.
+- The supadog mark and both sounds were made for this project. `scripts/make-logo.py` draws the mark and `scripts/make-sounds.py` makes the sounds.
 
 ## Our license
 

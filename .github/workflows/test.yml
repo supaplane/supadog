@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   cargo:
     runs-on: macos-latest
@@ -13,7 +19,30 @@ jobs:
         with:
           toolchain: "1.101.0"
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo test -p supadog-core -p supadog-cli
-      - run: cargo check -p supadog-gpui
-      - run: cargo clippy -p supadog-core -p supadog-cli --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # Draws every component and every page without a window. A blank picture fails the job.
+  pictures:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p supadog-ui -p supadog-gpui --all-targets --features supadog-ui/storybook,supadog-gpui/shots --locked -- -D warnings
+      - run: cargo test -p supadog-ui -p supadog-gpui --features supadog-ui/storybook,supadog-gpui/shots --locked
+      - name: Storybook
+        run: cargo run -p supadog-ui --features storybook --bin supadog-storybook --locked -- --shots pictures/components
+      - name: Pages
+        run: cargo run -p supadog-gpui --features shots --locked -- --shots pictures/pages
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: pictures/**/*.png
+          if-no-files-found: error

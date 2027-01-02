@@ -311,7 +311,97 @@ unsafe fn libc_getloadavg(loads: *mut f64, n: i32) -> i32 {
     unsafe { getloadavg(loads, n) }
 }
 
+/// Cumulative CPU ticks as `[user, system, idle, nice]`.
+type CpuTicks = [u32; 4];
+
+#[cfg(target_os = "macos")]
+pub fn cpu_ticks() -> Option<CpuTicks> {
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
+    }
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    let mut ticks: CpuTicks = [0; 4];
+    let mut count = ticks.len() as u32;
+    let rc = unsafe {
+        host_statistics(
+            mach_host_self(),
+            HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    (rc == 0).then_some(ticks)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn cpu_ticks() -> Option<CpuTicks> {
+    parse_proc_stat(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
+/// Parse the aggregate `cpu` line of `/proc/stat`. Waiting on I/O counts as idle.
+pub fn parse_proc_stat(text: &str) -> Option<CpuTicks> {
+    let line = text.lines().find(|l| l.starts_with("cpu "))?;
+    let v: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let at = |i: usize| v.get(i).copied().unwrap_or(0);
+    Some([
+        at(0) as u32,
+        (at(2) + at(5) + at(6)) as u32,
+        (at(3) + at(4)) as u32,
+        at(1) as u32,
+    ])
+}
+
+/// Busy share between two tick readings as `(used, user, system)` percentages.
+/// Counters are 32-bit and wrap on long uptimes.
+pub fn cpu_usage_between(before: CpuTicks, after: CpuTicks) -> Option<(f64, f64, f64)> {
+    let d: Vec<f64> = (0..4)
+        .map(|i| after[i].wrapping_sub(before[i]) as f64)
+        .collect();
+    let total: f64 = d.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let pct = |v: f64| (v / total * 1000.0).round() / 10.0;
+    Some((pct(d[0] + d[1] + d[3]), pct(d[0] + d[3]), pct(d[1])))
+}
+
+/// CPU use since the previous reading in this process, or over a short sample on the first call.
+fn cpu_usage() -> Value {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(CpuTicks, Instant)>> = Mutex::new(None);
+
+    let previous = LAST.lock().ok().and_then(|g| *g).filter(|(_, at)| {
+        let age = at.elapsed();
+        age > Duration::from_millis(250) && age < Duration::from_secs(120)
+    });
+    let before = match previous {
+        Some((ticks, _)) => Some(ticks),
+        None => {
+            let ticks = cpu_ticks();
+            std::thread::sleep(Duration::from_millis(250));
+            ticks
+        }
+    };
+    let after = cpu_ticks();
+    if let (Some(ticks), Ok(mut guard)) = (after, LAST.lock()) {
+        *guard = Some((ticks, Instant::now()));
+    }
+    match before.zip(after).and_then(|(a, b)| cpu_usage_between(a, b)) {
+        Some((used, user, system)) => {
+            json!({"used_pct": used, "user_pct": user, "system_pct": system})
+        }
+        None => json!({"used_pct": null}),
+    }
+}
+
 pub fn collect_metrics() -> (Value, Vec<ProcessRow>) {
+    let cpu = cpu_usage();
     let (l1, l5, l15) = loadavg();
     let cpu_count = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -322,8 +412,11 @@ pub fn collect_metrics() -> (Value, Vec<ProcessRow>) {
     } else {
         linux_metrics()
     };
-    let rows = process_snapshot().unwrap_or_default();
-    let counts = json!({
+    let (rows, process_error) = match process_snapshot() {
+        Ok(rows) => (rows, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let mut counts = json!({
         "total": rows.len(),
         "running": rows.iter().filter(|r| r.running).count(),
         "stuck": rows.iter().filter(|r| r.stuck).count(),
@@ -331,10 +424,15 @@ pub fn collect_metrics() -> (Value, Vec<ProcessRow>) {
         "stopped": rows.iter().filter(|r| r.stopped).count(),
         "sleeping": rows.iter().filter(|r| r.stat.starts_with('S')).count(),
     });
+    if let Some(error) = process_error {
+        // Without this, a failed `ps` would look like a perfectly quiet machine.
+        counts["error"] = json!(error);
+    }
     let metrics = json!({
         "hostname": hostname(),
         "platform": if cfg!(target_os = "macos") { "macos" } else { "linux" },
         "cpu_count": cpu_count,
+        "cpu": cpu,
         "load": { "1": (l1 * 100.0).round() / 100.0, "5": (l5 * 100.0).round() / 100.0, "15": (l15 * 100.0).round() / 100.0,
                   "per_core": ((l1 / cpu_count as f64) * 100.0).round() / 100.0 },
         "memory": mem, "processes": counts, "accounted": {},
@@ -614,7 +712,11 @@ fn app_bundle_name(cmd: &str) -> Option<String> {
             }
         }
     }
-    None
+    // An app somewhere else, such as Discord in "Application Support". Folder names may hold
+    // spaces, but " /" starts an argument.
+    let program = cmd.split(" /").next().unwrap_or(cmd);
+    let bundle = program.starts_with('/').then(|| program.find(".app/"))??;
+    program[..bundle].rsplit('/').next().map(str::to_string)
 }
 
 pub fn bundle_key(cmd: &str) -> Option<String> {
@@ -704,6 +806,30 @@ mod tests {
     }
 
     #[test]
+    fn cpu_usage_from_ticks() {
+        // 100 user + 50 system + 850 idle
+        let (used, user, system) =
+            cpu_usage_between([1000, 500, 9000, 0], [1100, 550, 9850, 0]).unwrap();
+        assert_eq!((used, user, system), (15.0, 10.0, 5.0));
+        // No time passed means no reading rather than 0%.
+        assert!(cpu_usage_between([1, 1, 1, 1], [1, 1, 1, 1]).is_none());
+        // Counters wrap at 32 bits.
+        let (used, _, _) = cpu_usage_between([u32::MAX - 9, 0, 0, 0], [40, 0, 50, 0]).unwrap();
+        assert_eq!(used, 50.0);
+        assert_eq!(
+            parse_proc_stat("cpu  10 2 5 100 20 1 1 0 0 0\ncpu0 1 1 1 1\n"),
+            Some([10, 7, 120, 2])
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn live_cpu_reading_is_a_percentage() {
+        let used = cpu_usage()["used_pct"].as_f64().expect("cpu reading");
+        assert!((0.0..=100.0).contains(&used), "{used}");
+    }
+
+    #[test]
     fn swap_and_vm_stat_parsing() {
         let (used, total, free) =
             parse_swap_macos("total = 9216.00M  used = 1024.00M  free = 8192.00M  (encrypted)");
@@ -788,6 +914,16 @@ mod tests {
             "Google Chrome"
         );
         assert_eq!(app_label("/usr/bin/python3 script.py"), "python3");
+        assert_eq!(
+            app_label(
+                "/Users/me/Library/Application Support/discord/Discord.app/Contents/Frameworks/Discord Helper.app/Contents/MacOS/Discord Helper --type=gpu"
+            ),
+            "Discord"
+        );
+        assert_eq!(
+            app_label("/usr/bin/python3 /Users/me/Notes.app/run.py"),
+            "python3"
+        );
         assert_eq!(app_label("launchd_sim /x"), "iOS Simulator");
     }
 
